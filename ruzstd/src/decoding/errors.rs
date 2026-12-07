@@ -13,6 +13,7 @@ use std::error::Error as StdError;
 #[non_exhaustive]
 pub enum FrameDescriptorError {
     InvalidFrameContentSizeFlag { got: u8 },
+    ReservedBitSet,
 }
 
 impl fmt::Display for FrameDescriptorError {
@@ -21,6 +22,10 @@ impl fmt::Display for FrameDescriptorError {
             Self::InvalidFrameContentSizeFlag { got } => write!(
                 f,
                 "Invalid Frame_Content_Size_Flag; Is: {got}, Should be one of: 0, 1, 2, 3"
+            ),
+            Self::ReservedBitSet => write!(
+                f,
+                "The reserved bit of the Frame_Header_Descriptor must be zero"
             ),
         }
     }
