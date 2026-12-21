@@ -151,8 +151,8 @@ impl SuffixStore {
         let s4 = (s4 << 56).wrapping_mul(POLY);
 
         let index = s0 ^ s1 ^ s2 ^ s3 ^ s4;
-        let index = index >> (64 - self.len_log);
-        index as usize % self.slots.len()
+        // The shift leaves `len_log` bits, and 2^len_log is at most the number of slots.
+        (index >> (64 - self.len_log)) as usize
     }
 }
 
