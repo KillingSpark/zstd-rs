@@ -131,8 +131,7 @@ pub struct FSETable {
 
 impl FSETable {
     pub(crate) fn next_state(&self, symbol: u8, idx: usize) -> &State {
-        let states = &self.states[symbol as usize];
-        states.get(idx, self.table_size)
+        self.states[symbol as usize].get(idx)
     }
 
     pub(crate) fn start_state(&self, symbol: u8) -> &State {
@@ -193,15 +192,26 @@ pub(super) struct SymbolStates {
     /// Sorted by baseline to allow easy lookup using an index
     pub(super) states: Vec<State>,
     pub(super) probability: i32,
+    /// The first `narrow_count` states each cover `1 << narrow_bits` indexes.
+    /// The states after them each cover twice as many.
+    narrow_count: usize,
+    narrow_bits: u8,
 }
 
 impl SymbolStates {
-    fn get(&self, idx: usize, max_idx: usize) -> &State {
-        let start_search_at = (idx * self.states.len()) / max_idx;
-        self.states[start_search_at..]
-            .iter()
-            .find(|state| state.contains(idx))
-            .unwrap()
+    /// The state that covers `idx`. The states are sorted by the indexes they cover and
+    /// come in two widths, so its position can be computed.
+    #[inline(always)]
+    fn get(&self, idx: usize) -> &State {
+        let narrow_end = self.narrow_count << self.narrow_bits;
+        let position = if idx < narrow_end {
+            idx >> self.narrow_bits
+        } else {
+            self.narrow_count + ((idx - narrow_end) >> (self.narrow_bits + 1))
+        };
+        let state = &self.states[position];
+        debug_assert!(state.contains(idx));
+        state
     }
 }
 
@@ -314,6 +324,8 @@ pub(super) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     let mut states = core::array::from_fn::<SymbolStates, 256, _>(|_| SymbolStates {
         states: Vec::new(),
         probability: 0,
+        narrow_count: 0,
+        narrow_bits: 0,
     });
 
     // distribute -1 symbols
@@ -331,6 +343,8 @@ pub(super) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
             index: negative_idx,
         });
         states[symbol].probability = -1;
+        states[symbol].narrow_count = 1;
+        states[symbol].narrow_bits = acc_log;
         negative_idx -= 1;
     }
 
@@ -402,6 +416,8 @@ pub(super) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
 
         // For encoding we use the states ordered by the indexes they target
         state.states.sort_by_key(|l| l.baseline);
+        state.narrow_count = single_states as usize;
+        state.narrow_bits = num_bits;
     }
 
     FSETable {
