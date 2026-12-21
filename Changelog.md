@@ -4,6 +4,8 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Fix panic in FSE encoder table construction when only symbol 0 is present
+
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences
