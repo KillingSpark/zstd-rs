@@ -115,13 +115,14 @@ impl BlockDecoder {
     ) -> Result<(), DecompressBlockError> {
         // The compressed size is also bounded by Block_Maximum_Size
         // (RFC 8878 3.1.1.2.4). Check before materializing the body.
-        Self::check_decompressed_size(header.content_size as usize, max_block_decoded_len)?;
-        workspace
-            .block_content_buffer
-            .resize(header.content_size as usize, 0);
+        let content_size = header.content_size as usize;
+        Self::check_decompressed_size(content_size, max_block_decoded_len)?;
+        if workspace.block_content_buffer.len() < content_size {
+            workspace.block_content_buffer.resize(content_size, 0);
+        }
 
-        source.read_exact(workspace.block_content_buffer.as_mut_slice())?;
-        let raw = workspace.block_content_buffer.as_slice();
+        source.read_exact(&mut workspace.block_content_buffer[..content_size])?;
+        let raw = &workspace.block_content_buffer[..content_size];
 
         let mut section = LiteralsSection::new();
         let bytes_in_literals_header = section.parse_from_header(raw)?;
@@ -154,18 +155,19 @@ impl BlockDecoder {
         let raw_literals = &raw[..upper_limit_for_literals];
         vprintln!("Slice for literals: {}", raw_literals.len());
 
-        workspace.literals_buffer.clear(); //all literals of the previous block must have been used in the sequence execution anyways. just be defensive here
         let bytes_used_in_literals_section = decode_literals(
             &section,
             &mut workspace.huf,
             raw_literals,
             &mut workspace.literals_buffer,
         )?;
+        let literals_len = section.regenerated_size as usize;
+        workspace.literals_len = literals_len;
         assert!(
-            section.regenerated_size == workspace.literals_buffer.len() as u32,
-            "Wrong number of literals: {}, Should have been: {}",
+            literals_len <= workspace.literals_buffer.len(),
+            "Wrong number of literals: {}, Should have been at least: {}",
             workspace.literals_buffer.len(),
-            section.regenerated_size
+            literals_len
         );
         assert!(bytes_used_in_literals_section == upper_limit_for_literals as u32);
 
@@ -207,7 +209,9 @@ impl BlockDecoder {
                     },
                 ));
             }
-            workspace.buffer.push(&workspace.literals_buffer);
+            workspace
+                .buffer
+                .push(&workspace.literals_buffer[..literals_len]);
             workspace.sequences.clear();
         }
 

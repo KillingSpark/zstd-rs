@@ -28,6 +28,16 @@ impl<'s> BitReaderReversed<'s> {
         self.index as isize * 8 + (64 - self.bits_consumed as isize) - self.extra_bits as isize
     }
 
+    /// Moves the reader to the position of a bit container loaded from `index..index + 8`
+    /// with `bits_consumed` bits already used.
+    #[inline(always)]
+    pub(crate) fn set_position(&mut self, index: usize, bits_consumed: u8) {
+        self.index = index;
+        self.bits_consumed = bits_consumed;
+        self.bit_container = u64::from_le_bytes((&self.source[index..][..8]).try_into().unwrap());
+        self.extra_bits = 0;
+    }
+
     /// How many bytes are definitely still unread in the stream
     pub fn byte_idx(&self) -> usize {
         self.index
@@ -178,6 +188,15 @@ impl<'s> BitReaderReversed<'s> {
         }
 
         (self.get_bits(n1), self.get_bits(n2), self.get_bits(n3))
+    }
+
+    /// Like `get_bits`, for a reader that was just refilled and has at least `n` bits left.
+    #[inline(always)]
+    pub(crate) fn get_bits_unchecked(&mut self, n: u8) -> u64 {
+        // Shifting in two steps keeps this valid for n == 0.
+        let value = ((self.bit_container << self.bits_consumed) >> 1) >> (63 - n);
+        self.consume(n);
+        value
     }
 
     /// Like get_bits_triple but doesn't check whether enough bits are available in the internal buffer

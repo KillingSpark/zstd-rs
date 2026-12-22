@@ -4,6 +4,8 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Speed up decoding (safe Rust only): decode four-stream Huffman literals side by side, remove per-entry division in FSE table building, add 64-bit `BitReader` and FSE header reading fast paths, precompute predefined FSE tables and LL/ML lookup tables, streamline Huffman table construction, and reuse block/literals scratch buffers without per-block zero-fills
+
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences

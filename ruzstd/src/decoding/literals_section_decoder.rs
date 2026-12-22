@@ -5,23 +5,33 @@ use super::super::blocks::literals_section::{LiteralsSection, LiteralsSectionTyp
 use super::scratch::HuffmanScratch;
 use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::DecompressLiteralsError;
-use crate::huff0::HuffmanDecoder;
+use crate::huff0::{decode_four_streams, HuffmanDecoder};
 use alloc::vec::Vec;
 
-/// Decode and decompress the provided literals section into `target`, returning the number of bytes read.
+/// Decode and decompress the provided literals section into the start of `target`,
+/// reusing `target`'s initialized high-water storage to avoid zero-filling every block.
+/// Returns the number of compressed bytes read; the decoded literals occupy
+/// `target[..section.regenerated_size as usize]`.
 pub fn decode_literals(
     section: &LiteralsSection,
     scratch: &mut HuffmanScratch,
     source: &[u8],
     target: &mut Vec<u8>,
 ) -> Result<u32, DecompressLiteralsError> {
+    let regen = section.regenerated_size as usize;
     match section.ls_type {
         LiteralsSectionType::Raw => {
-            target.extend(&source[0..section.regenerated_size as usize]);
+            if target.len() < regen {
+                target.resize(regen, 0);
+            }
+            target[..regen].copy_from_slice(&source[..regen]);
             Ok(section.regenerated_size)
         }
         LiteralsSectionType::RLE => {
-            target.resize(target.len() + section.regenerated_size as usize, source[0]);
+            if target.len() < regen {
+                target.resize(regen, 0);
+            }
+            target[..regen].fill(source[0]);
             Ok(1)
         }
         LiteralsSectionType::Compressed | LiteralsSectionType::Treeless => {
@@ -47,8 +57,11 @@ fn decompress_literals(
 
     let compressed_size = section.compressed_size.ok_or(err::MissingCompressedSize)? as usize;
     let num_streams = section.num_streams.ok_or(err::MissingNumStreams)?;
+    let regen = section.regenerated_size as usize;
 
-    target.reserve(section.regenerated_size as usize);
+    if target.capacity() < regen {
+        target.reserve(regen - target.len());
+    }
     let source = &source[0..compressed_size];
     let mut bytes_read = 0;
 
@@ -91,32 +104,48 @@ fn decompress_literals(
         let stream3 = &source[jump2..jump3];
         let stream4 = &source[jump3..];
 
-        for stream in &[stream1, stream2, stream3, stream4] {
-            let mut decoder = HuffmanDecoder::new(&scratch.table);
-            let mut br = BitReaderReversed::new(stream);
-            //skip the 0 padding at the end of the last byte of the bit stream and throw away the first 1 found
-            let mut skipped_bits = 0;
-            loop {
-                let val = br.get_bits(1);
-                skipped_bits += 1;
-                if val == 1 || skipped_bits > 8 {
-                    break;
+        // The four streams side by side, if they are as the format says. If not, one after
+        // the other, which also finds out what is wrong with them.
+        let streams = [stream1, stream2, stream3, stream4];
+        if target.len() < regen {
+            target.resize(regen, 0);
+        }
+        let decoded = decode_four_streams(&scratch.table, streams, &mut target[..regen]);
+        if !decoded {
+            target.clear();
+            for stream in streams {
+                let mut decoder = HuffmanDecoder::new(&scratch.table);
+                let mut br = BitReaderReversed::new(stream);
+                //skip the 0 padding at the end of the last byte of the bit stream and throw away the first 1 found
+                let mut skipped_bits = 0;
+                loop {
+                    let val = br.get_bits(1);
+                    skipped_bits += 1;
+                    if val == 1 || skipped_bits > 8 {
+                        break;
+                    }
+                }
+                if skipped_bits > 8 {
+                    //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
+                    return Err(DecompressLiteralsError::ExtraPadding { skipped_bits });
+                }
+                decoder.init_state(&mut br);
+
+                while br.bits_remaining() > -(scratch.table.max_num_bits as isize) {
+                    target.push(decoder.decode_symbol());
+                    decoder.next_state(&mut br);
+                }
+                if br.bits_remaining() != -(scratch.table.max_num_bits as isize) {
+                    return Err(DecompressLiteralsError::BitstreamReadMismatch {
+                        read_til: br.bits_remaining(),
+                        expected: -(scratch.table.max_num_bits as isize),
+                    });
                 }
             }
-            if skipped_bits > 8 {
-                //if more than 7 bits are 0, this is not the correct end of the bitstream. Either a bug or corrupted data
-                return Err(DecompressLiteralsError::ExtraPadding { skipped_bits });
-            }
-            decoder.init_state(&mut br);
-
-            while br.bits_remaining() > -(scratch.table.max_num_bits as isize) {
-                target.push(decoder.decode_symbol());
-                decoder.next_state(&mut br);
-            }
-            if br.bits_remaining() != -(scratch.table.max_num_bits as isize) {
-                return Err(DecompressLiteralsError::BitstreamReadMismatch {
-                    read_til: br.bits_remaining(),
-                    expected: -(scratch.table.max_num_bits as isize),
+            if target.len() != regen {
+                return Err(DecompressLiteralsError::DecodedLiteralCountMismatch {
+                    decoded: target.len(),
+                    expected: regen,
                 });
             }
         }
@@ -125,6 +154,7 @@ fn decompress_literals(
     } else {
         //just decode the one stream
         assert!(num_streams == 1);
+        target.clear();
         let mut decoder = HuffmanDecoder::new(&scratch.table);
         let mut br = BitReaderReversed::new(source);
         let mut skipped_bits = 0;
@@ -145,13 +175,12 @@ fn decompress_literals(
             decoder.next_state(&mut br);
         }
         bytes_read += source.len() as u32;
-    }
-
-    if target.len() != section.regenerated_size as usize {
-        return Err(DecompressLiteralsError::DecodedLiteralCountMismatch {
-            decoded: target.len(),
-            expected: section.regenerated_size as usize,
-        });
+        if target.len() != regen {
+            return Err(DecompressLiteralsError::DecodedLiteralCountMismatch {
+                decoded: target.len(),
+                expected: regen,
+            });
+        }
     }
 
     Ok(bytes_read)

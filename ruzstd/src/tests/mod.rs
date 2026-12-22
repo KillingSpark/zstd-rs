@@ -861,6 +861,8 @@ pub mod decode_corpus;
 pub mod dict_test;
 #[cfg(feature = "std")]
 pub mod encode_corpus;
+#[cfg(test)]
+mod four_streams;
 pub mod fuzz_regressions;
 
 #[cfg(feature = "std")]
