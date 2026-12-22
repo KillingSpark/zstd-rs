@@ -190,6 +190,15 @@ impl<'s> BitReaderReversed<'s> {
         (self.get_bits(n1), self.get_bits(n2), self.get_bits(n3))
     }
 
+    /// Like `get_bits`, for a reader that was just refilled and has at least `n` bits left.
+    #[inline(always)]
+    pub(crate) fn get_bits_unchecked(&mut self, n: u8) -> u64 {
+        // Shifting in two steps keeps this valid for n == 0.
+        let value = ((self.bit_container << self.bits_consumed) >> 1) >> (63 - n);
+        self.consume(n);
+        value
+    }
+
     /// Like get_bits_triple but doesn't check whether enough bits are available in the internal buffer
     #[inline(always)]
     pub fn get_bits_triple_unchecked(&mut self, n1: u8, n2: u8, n3: u8) -> (u64, u64, u64) {

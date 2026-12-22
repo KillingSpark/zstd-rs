@@ -10,6 +10,10 @@ impl<'s> BitReader<'s> {
         BitReader { idx: 0, source }
     }
 
+    pub(crate) fn from_bit_offset(source: &'s [u8], idx: usize) -> BitReader<'s> {
+        BitReader { idx, source }
+    }
+
     pub fn bits_left(&self) -> usize {
         self.source.len() * 8 - self.idx
     }
@@ -37,6 +41,19 @@ impl<'s> BitReader<'s> {
                 requested: n,
                 remaining: self.bits_left(),
             });
+        }
+
+        // Fast path: when at least 8 bytes remain starting at the current byte and n <= 56,
+        // one unaligned u64 load covers all requested bits across any byte boundary.
+        let byte_idx = self.idx >> 3;
+        if n <= 56 {
+            if let Some(bytes) = self.source.get(byte_idx..byte_idx + 8) {
+                let word = u64::from_le_bytes(core::convert::TryInto::try_into(bytes).unwrap());
+                let bit_off = (self.idx & 7) as u32;
+                let mask = (1u64 << n) - 1;
+                self.idx += n;
+                return Ok((word >> bit_off) & mask);
+            }
         }
 
         let old_idx = self.idx;

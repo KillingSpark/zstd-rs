@@ -219,9 +219,6 @@ pub struct HuffmanTable {
     /// to read from the bitstream before checking the table. This
     /// value must be 11 or lower.
     pub max_num_bits: u8,
-    bits: Vec<u8>,
-    bit_ranks: Vec<u32>,
-    rank_indexes: Vec<usize>,
     /// In some cases, the list of weights is compressed using FSE compression.
     fse_table: FSETable,
 }
@@ -234,9 +231,6 @@ impl HuffmanTable {
 
             weights: Vec::with_capacity(256),
             max_num_bits: 0,
-            bits: Vec::with_capacity(256),
-            bit_ranks: Vec::with_capacity(11),
-            rank_indexes: Vec::with_capacity(11),
             fse_table: FSETable::new(255),
         }
     }
@@ -248,8 +242,6 @@ impl HuffmanTable {
         self.decode.extend_from_slice(&other.decode);
         self.weights.extend_from_slice(&other.weights);
         self.max_num_bits = other.max_num_bits;
-        self.bits.extend_from_slice(&other.bits);
-        self.rank_indexes.extend_from_slice(&other.rank_indexes);
         self.fse_table.reinit_from(&other.fse_table);
     }
 
@@ -258,9 +250,6 @@ impl HuffmanTable {
         self.decode.clear();
         self.weights.clear();
         self.max_num_bits = 0;
-        self.bits.clear();
-        self.bit_ranks.clear();
-        self.rank_indexes.clear();
         self.fse_table.reset();
     }
 
@@ -268,8 +257,6 @@ impl HuffmanTable {
     ///
     /// Returns the number of bytes read.
     pub fn build_decoder(&mut self, source: &[u8]) -> Result<u32, HuffmanTableError> {
-        self.decode.clear();
-
         let bytes_used = self.read_weights(source)?;
         self.build_table_from_weights()?;
         Ok(bytes_used)
@@ -357,6 +344,21 @@ impl HuffmanTable {
 
                 self.weights.clear();
 
+                // Fast loop: each weight FSE update consumes at most 6 bits (max_log = 6), so
+                // four updates consume at most 24 bits and cannot reach the end when >= 64 bits
+                // remain.
+                while br.bits_remaining() >= 64 && self.weights.len() <= 250 {
+                    br.refill_unchecked();
+                    self.weights.push(dec1.decode_symbol());
+                    dec1.update_state_fast(&mut br);
+                    self.weights.push(dec2.decode_symbol());
+                    dec2.update_state_fast(&mut br);
+                    self.weights.push(dec1.decode_symbol());
+                    dec1.update_state_fast(&mut br);
+                    self.weights.push(dec2.decode_symbol());
+                    dec2.update_state_fast(&mut br);
+                }
+
                 // The two decoders take turns decoding a single symbol and updating their state.
                 loop {
                     let w = dec1.decode_symbol();
@@ -437,15 +439,14 @@ impl HuffmanTable {
     fn build_table_from_weights(&mut self) -> Result<(), HuffmanTableError> {
         use HuffmanTableError as err;
 
-        self.bits.clear();
-        self.bits.resize(self.weights.len() + 1, 0);
-
+        let mut weight_ranks = [0u32; 16];
         let mut weight_sum: u32 = 0;
-        for w in &self.weights {
-            if *w > MAX_MAX_NUM_BITS {
-                return Err(err::WeightBiggerThanMaxNumBits { got: *w });
+        for &w in &self.weights {
+            if w > MAX_MAX_NUM_BITS {
+                return Err(err::WeightBiggerThanMaxNumBits { got: w });
             }
-            weight_sum += if *w > 0 { 1_u32 << (*w - 1) } else { 0 };
+            weight_sum += (1u32 << w) >> 1;
+            weight_ranks[usize::from(w)] += 1;
         }
 
         if weight_sum == 0 {
@@ -461,70 +462,64 @@ impl HuffmanTable {
         }
 
         let last_weight = highest_bit_set(left_over) as u8;
-
-        for symbol in 0..self.weights.len() {
-            let bits = if self.weights[symbol] > 0 {
-                max_bits + 1 - self.weights[symbol]
-            } else {
-                0
-            };
-            self.bits[symbol] = bits;
-        }
-
-        self.bits[self.weights.len()] = max_bits + 1 - last_weight;
         self.max_num_bits = max_bits;
 
         if max_bits > MAX_MAX_NUM_BITS {
             return Err(err::MaxBitsTooHigh { got: max_bits });
         }
 
-        self.bit_ranks.clear();
-        self.bit_ranks.resize((max_bits + 1) as usize, 0);
-        for num_bits in &self.bits {
-            self.bit_ranks[(*num_bits) as usize] += 1;
-        }
+        weight_ranks[usize::from(last_weight)] += 1;
 
-        //fill with dummy symbols
+        let table_size = 1usize << max_bits;
+        // Ensure decode has exact length `1 << max_num_bits`. Every entry is
+        // overwritten below (guaranteed by `rank_indexes[max_bits + 1] == table_size`).
         self.decode.resize(
-            1 << self.max_num_bits,
+            table_size,
             Entry {
                 symbol: 0,
                 num_bits: 0,
             },
         );
+        let decode = &mut self.decode[..table_size];
 
-        //starting codes for each rank
-        self.rank_indexes.clear();
-        self.rank_indexes.resize((max_bits + 1) as usize, 0);
-
-        self.rank_indexes[max_bits as usize] = 0;
-        for bits in (1..self.rank_indexes.len() as u8).rev() {
-            self.rank_indexes[bits as usize - 1] = self.rank_indexes[bits as usize]
-                + self.bit_ranks[bits as usize] as usize * (1 << (max_bits - bits));
+        // Starting index in `decode` for each weight `w` (`1..=max_bits`, where
+        // `bits = max_bits + 1 - w` and span `len = 1 << (w - 1)`).
+        let mut rank_indexes = [0usize; 16];
+        let mut idx = 0usize;
+        for w in 1..=usize::from(max_bits) {
+            rank_indexes[w] = idx;
+            idx += (weight_ranks[w] as usize) << (w - 1);
         }
 
         assert!(
-            self.rank_indexes[0] == self.decode.len(),
+            idx == decode.len(),
             "rank_idx[0]: {} should be: {}",
-            self.rank_indexes[0],
-            self.decode.len()
+            idx,
+            decode.len()
         );
 
-        for symbol in 0..self.bits.len() {
-            let bits_for_symbol = self.bits[symbol];
-            if bits_for_symbol != 0 {
-                // allocate code for the symbol and set in the table
-                // a code ignores all max_bits - bits[symbol] bits, so it gets
-                // a range that spans all of those in the decoding table
-                let base_idx = self.rank_indexes[bits_for_symbol as usize];
-                let len = 1 << (max_bits - bits_for_symbol);
-                self.rank_indexes[bits_for_symbol as usize] += len;
-                for idx in 0..len {
-                    self.decode[base_idx + idx].symbol = symbol as u8;
-                    self.decode[base_idx + idx].num_bits = bits_for_symbol;
-                }
+        let max_bits_plus_1 = max_bits + 1;
+        for (symbol, &w) in self.weights.iter().enumerate() {
+            if w != 0 {
+                let w_idx = usize::from(w);
+                let base_idx = rank_indexes[w_idx];
+                let len = 1usize << (w_idx - 1);
+                rank_indexes[w_idx] = base_idx + len;
+                decode[base_idx..base_idx + len].fill(Entry {
+                    symbol: symbol as u8,
+                    num_bits: max_bits_plus_1 - w,
+                });
             }
         }
+
+        // Last inferred symbol
+        let w_idx = usize::from(last_weight);
+        let base_idx = rank_indexes[w_idx];
+        let len = 1usize << (w_idx - 1);
+        decode[base_idx..base_idx + len].fill(Entry {
+            symbol: self.weights.len() as u8,
+            num_bits: max_bits_plus_1 - last_weight,
+        });
 
         Ok(())
     }
