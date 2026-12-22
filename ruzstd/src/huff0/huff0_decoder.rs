@@ -4,6 +4,7 @@ use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::HuffmanTableError;
 use crate::fse::{FSEDecoder, FSETable};
 use alloc::vec::Vec;
+use core::convert::TryInto;
 
 /// The Zstandard specification limits the maximum length of a code to 11 bits.
 pub(crate) const MAX_MAX_NUM_BITS: u8 = 11;
@@ -51,6 +52,158 @@ impl<'t> HuffmanDecoder<'t> {
         self.state |= new_bits;
         num_bits
     }
+}
+
+/// How many symbols of each stream `decode_four_streams` decodes between two refills. A
+/// refill leaves at most 7 bits of the 64 consumed, and a symbol has 11 bits at most, so
+/// the fifth symbol is looked up with 7 + 4 * 11 bits consumed and 11 more to look at.
+const SYMBOLS_PER_REFILL: usize = 5;
+
+/// One Huffman stream as `decode_four_streams` reads it.
+struct FastStream<'s> {
+    source: &'s [u8],
+    /// The index of the eight bytes of the source that the bits were read from.
+    index: usize,
+    /// How many bits of those eight bytes are consumed.
+    consumed: u32,
+    /// Those eight bytes with the consumed bits shifted out at the top.
+    bits: u64,
+}
+
+impl<'s> FastStream<'s> {
+    /// None if the stream is too short for the fast loop, or does not end in a mark.
+    fn new(source: &'s [u8]) -> Option<Self> {
+        let last = *source.last()?;
+        if last == 0 || source.len() < 8 {
+            return None;
+        }
+        Some(FastStream {
+            source,
+            index: source.len() - 8,
+            // The padding of zeros and the mark that ends it.
+            consumed: last.leading_zeros() + 1,
+            bits: 0,
+        })
+    }
+
+    /// Whether `refill` and `SYMBOLS_PER_REFILL` symbols can follow without reading before
+    /// the start of the source.
+    #[inline(always)]
+    fn can_refill(&self) -> bool {
+        self.index >= 8
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        self.index -= (self.consumed / 8) as usize;
+        self.consumed &= 7;
+        let bytes: [u8; 8] = (&self.source[self.index..][..8]).try_into().unwrap();
+        self.bits = u64::from_le_bytes(bytes) << self.consumed;
+    }
+
+    /// Decodes the symbol at the top of the bits and consumes its code.
+    #[inline(always)]
+    fn symbol(&mut self, decode: &[Entry], shift: u32) -> u8 {
+        let entry = decode[(self.bits >> shift) as usize & (decode.len() - 1)];
+        self.bits <<= entry.num_bits;
+        self.consumed += u32::from(entry.num_bits);
+        entry.symbol
+    }
+
+    /// Decodes the rest of the stream as `HuffmanDecoder` does, into `target`. False unless
+    /// the stream ends exactly where `target` is full.
+    fn finish(&self, table: &HuffmanTable, target: &mut [u8]) -> bool {
+        let end = -(table.max_num_bits as isize);
+        let mut br = BitReaderReversed::new(self.source);
+        br.set_position(self.index, self.consumed as u8);
+        let mut decoder = HuffmanDecoder::new(table);
+        decoder.init_state(&mut br);
+        for symbol in target {
+            if br.bits_remaining() <= end {
+                return false;
+            }
+            *symbol = decoder.decode_symbol();
+            decoder.next_state(&mut br);
+        }
+        br.bits_remaining() == end
+    }
+}
+
+/// Decodes the four Huffman streams of a literals section into `target`, when the streams
+/// are split as the format says: the first three hold a quarter of the symbols each,
+/// rounded up, and the last holds the rest.
+///
+/// This gives what four runs of `HuffmanDecoder`, one stream after the other, give, and is
+/// faster: the four streams take turns, so the processor works on four symbols at once,
+/// and the bits are checked once for every five symbols of a stream.
+///
+/// Returns false when the streams are not split that way, are very short, or do not end
+/// where they should. `target` holds no result then, and the caller has to decode with
+/// `HuffmanDecoder`, which finds out whether and how the section is wrong.
+pub fn decode_four_streams(table: &HuffmanTable, streams: [&[u8]; 4], target: &mut [u8]) -> bool {
+    let decode = table.decode.as_slice();
+    let max_num_bits = u32::from(table.max_num_bits);
+    if max_num_bits == 0
+        || max_num_bits > u32::from(MAX_MAX_NUM_BITS)
+        || decode.len() != 1 << max_num_bits
+    {
+        return false;
+    }
+
+    let quarter = target.len().div_ceil(4);
+    if 3 * quarter > target.len() {
+        return false;
+    }
+
+    let shift = 64 - max_num_bits;
+    let (target1, rest) = target.split_at_mut(quarter);
+    let (target2, rest) = rest.split_at_mut(quarter);
+    let (target3, target4) = rest.split_at_mut(quarter);
+
+    let [Some(mut stream1), Some(mut stream2), Some(mut stream3), Some(mut stream4)] =
+        streams.map(FastStream::new)
+    else {
+        return false;
+    };
+
+    let mut done = 0;
+    let chunks = target1
+        .chunks_exact_mut(SYMBOLS_PER_REFILL)
+        .zip(target2.chunks_exact_mut(SYMBOLS_PER_REFILL))
+        .zip(target3.chunks_exact_mut(SYMBOLS_PER_REFILL))
+        .zip(target4.chunks_exact_mut(SYMBOLS_PER_REFILL));
+    for (((chunk1, chunk2), chunk3), chunk4) in chunks {
+        if !(stream1.can_refill()
+            && stream2.can_refill()
+            && stream3.can_refill()
+            && stream4.can_refill())
+        {
+            break;
+        }
+        stream1.refill();
+        stream2.refill();
+        stream3.refill();
+        stream4.refill();
+        let symbols = chunk1
+            .iter_mut()
+            .zip(chunk2.iter_mut())
+            .zip(chunk3.iter_mut())
+            .zip(chunk4.iter_mut());
+        for (((symbol1, symbol2), symbol3), symbol4) in symbols {
+            *symbol1 = stream1.symbol(decode, shift);
+            *symbol2 = stream2.symbol(decode, shift);
+            *symbol3 = stream3.symbol(decode, shift);
+            *symbol4 = stream4.symbol(decode, shift);
+        }
+        done += SYMBOLS_PER_REFILL;
+    }
+
+    // The last symbols of each stream, with every check of the bit reader. The loop above
+    // ends with the shortest target, so `done` is in range for all four.
+    stream1.finish(table, &mut target1[done..])
+        && stream2.finish(table, &mut target2[done..])
+        && stream3.finish(table, &mut target3[done..])
+        && stream4.finish(table, &mut target4[done..])
 }
 
 /// A Huffman decoding table contains a list of Huffman prefix codes and their associated values

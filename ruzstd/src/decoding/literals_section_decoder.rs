@@ -5,7 +5,7 @@ use super::super::blocks::literals_section::{LiteralsSection, LiteralsSectionTyp
 use super::scratch::HuffmanScratch;
 use crate::bit_io::BitReaderReversed;
 use crate::decoding::errors::DecompressLiteralsError;
-use crate::huff0::HuffmanDecoder;
+use crate::huff0::{decode_four_streams, HuffmanDecoder};
 use alloc::vec::Vec;
 
 /// Decode and decompress the provided literals section into `target`, returning the number of bytes read.
@@ -91,7 +91,17 @@ fn decompress_literals(
         let stream3 = &source[jump2..jump3];
         let stream4 = &source[jump3..];
 
-        for stream in &[stream1, stream2, stream3, stream4] {
+        // Decode the four streams side by side when they are laid out as the format says;
+        // otherwise fall back to decoding one after the other so errors match exactly.
+        let streams = [stream1, stream2, stream3, stream4];
+        let start = target.len();
+        target.resize(start + section.regenerated_size as usize, 0);
+        let decoded = decode_four_streams(&scratch.table, streams, &mut target[start..]);
+        if !decoded {
+            target.truncate(start);
+        }
+
+        for stream in streams.iter().filter(|_| !decoded) {
             let mut decoder = HuffmanDecoder::new(&scratch.table);
             let mut br = BitReaderReversed::new(stream);
             //skip the 0 padding at the end of the last byte of the bit stream and throw away the first 1 found
