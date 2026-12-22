@@ -15,10 +15,10 @@ pub fn execute_sequences(
 
         if seq.ll > 0 {
             let high = literals_copy_counter + seq.ll as usize;
-            if high > scratch.literals_buffer.len() {
+            if high > scratch.literals_len {
                 return Err(ExecuteSequencesError::NotEnoughBytesForSequence {
                     wanted: high,
-                    have: scratch.literals_buffer.len(),
+                    have: scratch.literals_len,
                 });
             }
             let literals = &scratch.literals_buffer[literals_copy_counter..high];
@@ -47,8 +47,8 @@ pub fn execute_sequences(
             });
         }
     }
-    if literals_copy_counter < scratch.literals_buffer.len() {
-        let rest_literals = &scratch.literals_buffer[literals_copy_counter..];
+    if literals_copy_counter < scratch.literals_len {
+        let rest_literals = &scratch.literals_buffer[literals_copy_counter..scratch.literals_len];
         scratch.buffer.push(rest_literals);
         seq_sum += rest_literals.len() as u32;
         if seq_sum as usize > max_block_decoded_len {
