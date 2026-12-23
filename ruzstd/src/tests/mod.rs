@@ -856,6 +856,35 @@ fn test_sequences_header_rejects_reserved_symbol_compression_modes_bits() {
     }
 }
 
+#[test]
+fn test_frame_header_rejects_reserved_bit_in_frame_header_descriptor() {
+    use crate::decoding::errors::ReadFrameHeaderError;
+    use crate::decoding::frame::read_frame_header;
+
+    // Frame_Header_Descriptor with the reserved bit (bit 3) set, Single_Segment_flag
+    // set and a one byte Frame_Content_Size of 3, then one last raw block holding "abc".
+    // RFC 8878 3.1.1.1.1.4 says the reserved bit must be zero and a decoder compliant
+    // with this specification version must ensure it is not set.
+    let mut frame = [
+        0x28, 0xB5, 0x2F, 0xFD, // magic number
+        0x28, // descriptor: reserved bit set
+        0x03, // frame content size
+        0x19, 0x00, 0x00, // last raw block of 3 bytes
+        b'a', b'b', b'c',
+    ];
+
+    let result = read_frame_header(&frame[..]);
+    assert!(
+        matches!(result, Err(ReadFrameHeaderError::InvalidFrameDescriptor(_))),
+        "a frame with the reserved bit set was accepted: {:?}",
+        result.map(|(header, _)| header.descriptor.0)
+    );
+
+    // Clearing the reserved bit leaves a valid frame that still parses.
+    frame[4] = 0x20;
+    assert!(read_frame_header(&frame[..]).is_ok());
+}
+
 pub mod bit_reader;
 pub mod decode_corpus;
 pub mod dict_test;
