@@ -8,6 +8,7 @@ This document records the changes made between versions, starting with version 0
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences
 * Reject a sequences section header whose Symbol_Compression_Modes sets its reserved bits
+* Reject a frame whose Frame_Header_Descriptor has the reserved bit set
 
 # After 0.9.0
 
