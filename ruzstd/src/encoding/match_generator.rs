@@ -6,6 +6,7 @@
 //! The task here is to efficiently find matches in the already encoded data for the current suffix of the not yet encoded data.
 
 use alloc::vec::Vec;
+use core::convert::TryInto;
 use core::num::NonZeroU32;
 
 use super::CompressionLevel;
@@ -311,17 +312,18 @@ impl MatchGenerator {
 
     /// Find the common prefix length between two byte slices
     #[inline(always)]
-    fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-        Self::mismatch_chunks::<8>(a, b)
-    }
-
-    /// Find the common prefix length between two byte slices with a configurable chunk length
-    /// This enables vectorization optimizations
-    fn mismatch_chunks<const N: usize>(xs: &[u8], ys: &[u8]) -> usize {
-        let off = core::iter::zip(xs.chunks_exact(N), ys.chunks_exact(N))
-            .take_while(|(x, y)| x == y)
-            .count()
-            * N;
+    fn common_prefix_len(xs: &[u8], ys: &[u8]) -> usize {
+        // Eight bytes at a time. The lowest set bit of the difference is in the first byte
+        // that differs.
+        let mut off = 0;
+        for (x, y) in core::iter::zip(xs.chunks_exact(8), ys.chunks_exact(8)) {
+            let diff = u64::from_le_bytes(x.try_into().unwrap())
+                ^ u64::from_le_bytes(y.try_into().unwrap());
+            if diff != 0 {
+                return off + (diff.trailing_zeros() / 8) as usize;
+            }
+            off += 8;
+        }
         off + core::iter::zip(&xs[off..], &ys[off..])
             .take_while(|(x, y)| x == y)
             .count()
