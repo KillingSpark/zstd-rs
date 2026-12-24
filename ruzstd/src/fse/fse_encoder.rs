@@ -238,7 +238,9 @@ pub fn build_table_from_data(
             max_symbol = idx;
         }
     }
-    build_table_from_counts(&counts[..=max_symbol], max_log, avoid_0_numbit)
+    // At least two symbols: one that fills the whole table alone leaves no other
+    // symbol to hand a share to below.
+    build_table_from_counts(&counts[..=max_symbol.max(1)], max_log, avoid_0_numbit)
 }
 
 fn build_table_from_counts(counts: &[usize], max_log: u8, avoid_0_numbit: bool) -> FSETable {
@@ -442,4 +444,15 @@ pub(crate) fn default_ll_table() -> FSETable {
 
 pub(crate) fn default_of_table() -> FSETable {
     build_table_from_probabilities(OF_DIST, 5)
+}
+
+#[test]
+fn table_for_a_single_symbol() {
+    // Symbol 0 alone is what the literal lengths of a block are when no sequence has literals
+    for symbol in [0u8, 1, 35] {
+        let table = build_table_from_data(core::iter::repeat_n(symbol, 100), 9, true);
+        let sum: i32 = table.states.iter().map(|states| states.probability).sum();
+        assert_eq!(sum as usize, table.table_size);
+        assert!(table.states[symbol as usize].probability > 0);
+    }
 }
