@@ -6,7 +6,7 @@
 //! The task here is to efficiently find matches in the already encoded data for the current suffix of the not yet encoded data.
 
 use alloc::vec::Vec;
-use core::num::NonZeroUsize;
+use core::num::NonZeroU32;
 
 use super::CompressionLevel;
 use super::Matcher;
@@ -101,10 +101,11 @@ impl Matcher for MatchGeneratorDriver {
 /// This stores the index of a suffix of a string by hashing the first few bytes of that suffix
 /// This means that collisions just overwrite and that you need to check validity after a get
 struct SuffixStore {
-    // We use NonZeroUsize to enable niche optimization here.
-    // On store we do +1 and on get -1
-    // This is ok since usize::MAX is never a valid offset
-    slots: Vec<Option<NonZeroUsize>>,
+    // We use NonZeroU32 to enable niche optimization here and keep the table half the size
+    // (512 KiB instead of 1 MiB for a 128 KiB slice, reducing cache misses).
+    // On store we do +1 and on get -1.
+    // This is ok since add_data asserts data.len() < u32::MAX as usize.
+    slots: Vec<Option<NonZeroU32>>,
     len_log: u32,
 }
 
@@ -119,7 +120,7 @@ impl SuffixStore {
     #[inline(always)]
     fn insert(&mut self, suffix: &[u8], idx: usize) {
         let key = self.key(suffix);
-        self.slots[key] = Some(NonZeroUsize::new(idx + 1).unwrap());
+        self.slots[key] = NonZeroU32::new(idx as u32 + 1);
     }
 
     #[inline(always)]
@@ -131,7 +132,7 @@ impl SuffixStore {
     #[inline(always)]
     fn get(&self, suffix: &[u8]) -> Option<usize> {
         let key = self.key(suffix);
-        self.slots[key].map(|x| <NonZeroUsize as Into<usize>>::into(x) - 1)
+        self.slots[key].map(|x| x.get() as usize - 1)
     }
 
     #[inline(always)]
@@ -364,6 +365,8 @@ impl MatchGenerator {
         assert!(
             self.window.is_empty() || self.suffix_idx == self.window.last().unwrap().data.len()
         );
+        // Indexes into a slice are stored in 32 bits.
+        assert!(data.len() < u32::MAX as usize);
         self.reserve(data.len(), reuse_space);
         #[cfg(debug_assertions)]
         self.concat_window.extend_from_slice(&data);
