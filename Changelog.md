@@ -4,6 +4,8 @@ This document records the changes made between versions, starting with version 0
 
 # After 0.9.1 (Current)
 
+* Speed up `CompressionLevel::Fastest` match generator (bit-identical output): drop redundant hash modulo, halve hash table with `Option<NonZeroU32>`, insert with a single lookup, and locate mismatches via XOR + `trailing_zeros`
+
 * Reject oversized compressed block bodies before growing the decoder buffer
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences

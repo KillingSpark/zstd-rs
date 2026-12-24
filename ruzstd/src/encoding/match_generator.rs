@@ -6,7 +6,8 @@
 //! The task here is to efficiently find matches in the already encoded data for the current suffix of the not yet encoded data.
 
 use alloc::vec::Vec;
-use core::num::NonZeroUsize;
+use core::convert::TryInto;
+use core::num::NonZeroU32;
 
 use super::CompressionLevel;
 use super::Matcher;
@@ -101,10 +102,11 @@ impl Matcher for MatchGeneratorDriver {
 /// This stores the index of a suffix of a string by hashing the first few bytes of that suffix
 /// This means that collisions just overwrite and that you need to check validity after a get
 struct SuffixStore {
-    // We use NonZeroUsize to enable niche optimization here.
-    // On store we do +1 and on get -1
-    // This is ok since usize::MAX is never a valid offset
-    slots: Vec<Option<NonZeroUsize>>,
+    // We use NonZeroU32 to enable niche optimization here and keep the table half the size
+    // (512 KiB instead of 1 MiB for a 128 KiB slice, reducing cache misses).
+    // On store we do +1 and on get -1.
+    // This is ok since add_data asserts data.len() < u32::MAX as usize.
+    slots: Vec<Option<NonZeroU32>>,
     len_log: u32,
 }
 
@@ -116,22 +118,20 @@ impl SuffixStore {
         }
     }
 
+    /// Stores `idx` for this suffix, unless the slot is already taken.
     #[inline(always)]
-    fn insert(&mut self, suffix: &[u8], idx: usize) {
+    fn insert_if_absent(&mut self, suffix: &[u8], idx: usize) {
         let key = self.key(suffix);
-        self.slots[key] = Some(NonZeroUsize::new(idx + 1).unwrap());
-    }
-
-    #[inline(always)]
-    fn contains_key(&self, suffix: &[u8]) -> bool {
-        let key = self.key(suffix);
-        self.slots[key].is_some()
+        let slot = &mut self.slots[key];
+        if slot.is_none() {
+            *slot = NonZeroU32::new(idx as u32 + 1);
+        }
     }
 
     #[inline(always)]
     fn get(&self, suffix: &[u8]) -> Option<usize> {
         let key = self.key(suffix);
-        self.slots[key].map(|x| <NonZeroUsize as Into<usize>>::into(x) - 1)
+        self.slots[key].map(|x| x.get() as usize - 1)
     }
 
     #[inline(always)]
@@ -151,8 +151,8 @@ impl SuffixStore {
         let s4 = (s4 << 56).wrapping_mul(POLY);
 
         let index = s0 ^ s1 ^ s2 ^ s3 ^ s4;
-        let index = index >> (64 - self.len_log);
-        index as usize % self.slots.len()
+        // The shift leaves `len_log` bits, and 2^len_log is at most the number of slots.
+        (index >> (64 - self.len_log)) as usize
     }
 }
 
@@ -305,26 +305,25 @@ impl MatchGenerator {
 
             let last_entry = self.window.last_mut().unwrap();
             let key = &last_entry.data[self.suffix_idx..self.suffix_idx + MIN_MATCH_LEN];
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx);
-            }
+            last_entry.suffixes.insert_if_absent(key, self.suffix_idx);
             self.suffix_idx += 1;
         }
     }
 
     /// Find the common prefix length between two byte slices
     #[inline(always)]
-    fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
-        Self::mismatch_chunks::<8>(a, b)
-    }
-
-    /// Find the common prefix length between two byte slices with a configurable chunk length
-    /// This enables vectorization optimizations
-    fn mismatch_chunks<const N: usize>(xs: &[u8], ys: &[u8]) -> usize {
-        let off = core::iter::zip(xs.chunks_exact(N), ys.chunks_exact(N))
-            .take_while(|(x, y)| x == y)
-            .count()
-            * N;
+    fn common_prefix_len(xs: &[u8], ys: &[u8]) -> usize {
+        // Eight bytes at a time. The lowest set bit of the difference is in the first byte
+        // that differs.
+        let mut off = 0;
+        for (x, y) in core::iter::zip(xs.chunks_exact(8), ys.chunks_exact(8)) {
+            let diff = u64::from_le_bytes(x.try_into().unwrap())
+                ^ u64::from_le_bytes(y.try_into().unwrap());
+            if diff != 0 {
+                return off + (diff.trailing_zeros() / 8) as usize;
+            }
+            off += 8;
+        }
         off + core::iter::zip(&xs[off..], &ys[off..])
             .take_while(|(x, y)| x == y)
             .count()
@@ -339,9 +338,9 @@ impl MatchGenerator {
         }
         let slice = &last_entry.data[self.suffix_idx..idx];
         for (key_index, key) in slice.windows(MIN_MATCH_LEN).enumerate() {
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx + key_index);
-            }
+            last_entry
+                .suffixes
+                .insert_if_absent(key, self.suffix_idx + key_index);
         }
     }
 
@@ -364,6 +363,8 @@ impl MatchGenerator {
         assert!(
             self.window.is_empty() || self.suffix_idx == self.window.last().unwrap().data.len()
         );
+        // Indexes into a slice are stored in 32 bits.
+        assert!(data.len() < u32::MAX as usize);
         self.reserve(data.len(), reuse_space);
         #[cfg(debug_assertions)]
         self.concat_window.extend_from_slice(&data);
