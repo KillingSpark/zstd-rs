@@ -117,16 +117,14 @@ impl SuffixStore {
         }
     }
 
+    /// Stores `idx` for this suffix, unless the slot is already taken.
     #[inline(always)]
-    fn insert(&mut self, suffix: &[u8], idx: usize) {
+    fn insert_if_absent(&mut self, suffix: &[u8], idx: usize) {
         let key = self.key(suffix);
-        self.slots[key] = NonZeroU32::new(idx as u32 + 1);
-    }
-
-    #[inline(always)]
-    fn contains_key(&self, suffix: &[u8]) -> bool {
-        let key = self.key(suffix);
-        self.slots[key].is_some()
+        let slot = &mut self.slots[key];
+        if slot.is_none() {
+            *slot = NonZeroU32::new(idx as u32 + 1);
+        }
     }
 
     #[inline(always)]
@@ -306,9 +304,7 @@ impl MatchGenerator {
 
             let last_entry = self.window.last_mut().unwrap();
             let key = &last_entry.data[self.suffix_idx..self.suffix_idx + MIN_MATCH_LEN];
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx);
-            }
+            last_entry.suffixes.insert_if_absent(key, self.suffix_idx);
             self.suffix_idx += 1;
         }
     }
@@ -340,9 +336,9 @@ impl MatchGenerator {
         }
         let slice = &last_entry.data[self.suffix_idx..idx];
         for (key_index, key) in slice.windows(MIN_MATCH_LEN).enumerate() {
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx + key_index);
-            }
+            last_entry
+                .suffixes
+                .insert_if_absent(key, self.suffix_idx + key_index);
         }
     }
 
