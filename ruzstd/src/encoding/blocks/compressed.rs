@@ -224,19 +224,20 @@ fn encode_seqnum(seqnum: usize, writer: &mut BitWriter<impl AsMut<Vec<u8>>>) {
     const UPPER_LIMIT: usize = 0xFFFF + 0x7F00;
     match seqnum {
         1..=127 => writer.write_bits(seqnum as u32, 8),
-        128..=0x7FFF => {
+        // Counts from 0x7F00 would make the first byte 255, which marks the three-byte form
+        128..=0x7EFF => {
             let upper = ((seqnum >> 8) | 0x80) as u8;
             let lower = seqnum as u8;
             writer.write_bits(upper, 8);
             writer.write_bits(lower, 8);
         }
-        0x8000..=UPPER_LIMIT => {
+        0x7F00..=UPPER_LIMIT => {
             let encode = seqnum - 0x7F00;
             let upper = (encode >> 8) as u8;
             let lower = encode as u8;
             writer.write_bits(255u8, 8);
-            writer.write_bits(upper, 8);
             writer.write_bits(lower, 8);
+            writer.write_bits(upper, 8);
         }
         _ => unreachable!(),
     }
@@ -373,5 +374,39 @@ fn compress_literals(
         Some(new_encoder_table)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::sequence_section::SequencesHeader;
+
+    #[test]
+    fn sequence_count_is_read_back() {
+        // RLE for all three tables. It isn't zero, so a count of the wrong length is noticed.
+        const MODES: u8 = 0b0101_0100;
+
+        for (count, bytes) in [
+            (1, 1),
+            (127, 1),
+            (128, 2),
+            (0x7EFF, 2),
+            (0x7F00, 3),
+            (0x7FFF, 3),
+            (0x8000, 3),
+            (0xFFFF + 0x7F00, 3),
+        ] {
+            let mut output = Vec::new();
+            let mut writer = BitWriter::from(&mut output);
+            encode_seqnum(count, &mut writer);
+            writer.write_bits(MODES, 8);
+            writer.flush();
+
+            let mut header = SequencesHeader::new();
+            let read = header.parse_from_header(&output).unwrap();
+            assert_eq!(header.num_sequences, count as u32);
+            assert_eq!((read, output.len()), (bytes + 1, bytes as usize + 1));
+        }
     }
 }

@@ -8,6 +8,7 @@ This document records the changes made between versions, starting with version 0
 
 * Apply the per-block decoded size limit to a block's literals, including blocks with no sequences
 * Reject a sequences section header whose Symbol_Compression_Modes sets its reserved bits
+* Fix the encoding of the sequence count for blocks with 32512 or more sequences
 
 # After 0.9.0
 
