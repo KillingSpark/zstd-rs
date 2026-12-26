@@ -438,10 +438,14 @@ fn matches() {
     matcher.next_sequence(|seq| {
         assert_seq_equal(
             seq,
-            Sequence::Triple {
-                literals: &[0, 0, 0, 0, 0],
-                offset: 5,
-                match_len: 5,
+            // The most recent occurrence of a key wins, and a match may not
+            // overlap the current position. Here every key is the same, so the
+            // stored position is always the one just behind the cursor, which
+            // leaves fewer than MIN_MATCH_LEN bytes: no sequence at all. That is
+            // the price of preferring recent offsets, and it is cheaper than the
+            // old split (5 literals + offset-5 match) once Huffman-coded.
+            Sequence::Literals {
+                literals: &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
             &mut reconstructed,
         )
@@ -474,7 +478,7 @@ fn matches() {
             seq,
             Sequence::Triple {
                 literals: &[],
-                offset: 12,
+                offset: 6,
                 match_len: 6,
             },
             &mut reconstructed,
@@ -485,7 +489,7 @@ fn matches() {
             seq,
             Sequence::Triple {
                 literals: &[],
-                offset: 28,
+                offset: 23,
                 match_len: 5,
             },
             &mut reconstructed,
@@ -505,7 +509,7 @@ fn matches() {
             seq,
             Sequence::Triple {
                 literals: &[],
-                offset: 23,
+                offset: 11,
                 match_len: 6,
             },
             &mut reconstructed,

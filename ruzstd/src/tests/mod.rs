@@ -867,5 +867,7 @@ pub mod fuzz_regressions;
 #[test]
 fn verbose_disabled() {
     use crate::VERBOSE;
-    assert_eq!(VERBOSE, false);
+    // A constant can only be checked at compile time: the original `assert_eq!(VERBOSE, false)`
+    // was a runtime test of something no run can change.
+    const { assert!(!VERBOSE) };
 }

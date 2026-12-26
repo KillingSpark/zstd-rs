@@ -346,7 +346,12 @@ mod tests {
         bw.dump();
     }
 
+    /// The upper-bit check lives in a `debug_assert!` in `write_bits_64`, so a release build
+    /// compiles it out and has nothing to catch. Gating the test on `debug_assertions` keeps
+    /// `cargo test --release` honest: it fails on checks the build actually performs, not on
+    /// one that the same build has removed.
     #[test]
+    #[cfg(debug_assertions)]
     #[should_panic]
     fn catches_dirty_upper_bits() {
         let mut bw = BitWriter::new();
