@@ -14,6 +14,16 @@ use super::Sequence;
 
 const MIN_MATCH_LEN: usize = 5;
 
+/// How many bytes shorter than the best hashed match a repeat-offset match may
+/// be and still win.
+///
+/// A repeat offset is a symbol or two in the sequence stream, while a fresh
+/// offset costs up to fifteen bits of extra value, so a slightly shorter match
+/// through the history is still the better deal. Zero and two give the same
+/// bytes on the corpus; zero is kept so the choice is only made when a repeat
+/// match is at least as long.
+const REP_MATCH_SLACK: usize = 0;
+
 /// This is the default implementation of the `Matcher` trait. It allocates and reuses the buffers when possible.
 pub struct MatchGeneratorDriver {
     vec_pool: Vec<Vec<u8>>,
@@ -43,8 +53,7 @@ impl Matcher for MatchGeneratorDriver {
         self.match_generator.reset(|mut data, mut suffixes| {
             data.resize(data.capacity(), 0);
             vec_pool.push(data);
-            suffixes.slots.clear();
-            suffixes.slots.resize(suffixes.slots.capacity(), None);
+            suffixes.reset_slots();
             suffix_pool.push(suffixes);
         });
     }
@@ -84,8 +93,7 @@ impl Matcher for MatchGeneratorDriver {
             .add_data(space, suffixes, |mut data, mut suffixes| {
                 data.resize(data.capacity(), 0);
                 vec_pool.push(data);
-                suffixes.slots.clear();
-                suffixes.slots.resize(suffixes.slots.capacity(), None);
+                suffixes.reset_slots();
                 suffix_pool.push(suffixes);
             });
     }
@@ -116,26 +124,31 @@ impl SuffixStore {
         }
     }
 
+    /// Forget every stored suffix but keep the allocation, so a reused store does
+    /// not leak entries from the previous block.
+    fn reset_slots(&mut self) {
+        self.slots.fill(None);
+    }
+
     #[inline(always)]
     fn insert(&mut self, suffix: &[u8], idx: usize) {
-        let key = self.key(suffix);
+        let key = self.short_key(suffix);
         self.slots[key] = Some(NonZeroUsize::new(idx + 1).unwrap());
     }
 
     #[inline(always)]
-    fn contains_key(&self, suffix: &[u8]) -> bool {
-        let key = self.key(suffix);
-        self.slots[key].is_some()
-    }
-
-    #[inline(always)]
     fn get(&self, suffix: &[u8]) -> Option<usize> {
-        let key = self.key(suffix);
+        let key = self.short_key(suffix);
         self.slots[key].map(|x| <NonZeroUsize as Into<usize>>::into(x) - 1)
     }
 
     #[inline(always)]
-    fn key(&self, suffix: &[u8]) -> usize {
+    fn short_key(&self, suffix: &[u8]) -> usize {
+        self.raw_key(&suffix[..MIN_MATCH_LEN]) % self.slots.len()
+    }
+
+    #[inline(always)]
+    fn raw_key(&self, suffix: &[u8]) -> usize {
         let s0 = suffix[0] as u64;
         let s1 = suffix[1] as u64;
         let s2 = suffix[2] as u64;
@@ -151,8 +164,7 @@ impl SuffixStore {
         let s4 = (s4 << 56).wrapping_mul(POLY);
 
         let index = s0 ^ s1 ^ s2 ^ s3 ^ s4;
-        let index = index >> (64 - self.len_log);
-        index as usize % self.slots.len()
+        (index >> (64 - self.len_log)) as usize
     }
 }
 
@@ -178,6 +190,10 @@ pub(crate) struct MatchGenerator {
     suffix_idx: usize,
     /// Gets updated when a new sequence is returned to point right behind that sequence
     last_idx_in_sequence: usize,
+    /// The three most recent match offsets, maintained exactly as the sequence
+    /// writer maintains them, so that the matches chosen here can be written as
+    /// repeat codes. See [`crate::encoding::offset_history`].
+    rep: [u32; 3],
 }
 
 impl MatchGenerator {
@@ -191,6 +207,7 @@ impl MatchGenerator {
             concat_window: Vec::new(),
             suffix_idx: 0,
             last_idx_in_sequence: 0,
+            rep: crate::encoding::offset_history::INITIAL_REP_OFFSETS,
         }
     }
 
@@ -200,6 +217,7 @@ impl MatchGenerator {
         self.concat_window.clear();
         self.suffix_idx = 0;
         self.last_idx_in_sequence = 0;
+        self.rep = crate::encoding::offset_history::INITIAL_REP_OFFSETS;
         self.window.drain(..).for_each(|entry| {
             reuse_space(entry.data, entry.suffixes);
         });
@@ -238,51 +256,24 @@ impl MatchGenerator {
                 return true;
             }
 
-            // This is the key we are looking to find a match for
-            let key = &data_slice[..MIN_MATCH_LEN];
+            let literals_len = self.suffix_idx - self.last_idx_in_sequence;
 
-            // Look in each window entry
-            let mut candidate = None;
-            for (match_entry_idx, match_entry) in self.window.iter().enumerate() {
-                let is_last = match_entry_idx == self.window.len() - 1;
-                if let Some(match_index) = match_entry.suffixes.get(key) {
-                    let match_slice = if is_last {
-                        &match_entry.data[match_index..self.suffix_idx]
-                    } else {
-                        &match_entry.data[match_index..]
-                    };
-
-                    // Check how long the common prefix actually is
-                    let match_len = Self::common_prefix_len(match_slice, data_slice);
-
-                    // Collisions in the suffix store might make this check fail
-                    if match_len >= MIN_MATCH_LEN {
-                        let offset = match_entry.base_offset + self.suffix_idx - match_index;
-
-                        // If we are in debug/tests make sure the match we found is actually at the offset we calculated
-                        #[cfg(debug_assertions)]
-                        {
-                            let unprocessed = last_entry.data.len() - self.suffix_idx;
-                            let start = self.concat_window.len() - unprocessed - offset;
-                            let end = start + match_len;
-                            let check_slice = &self.concat_window[start..end];
-                            debug_assert_eq!(check_slice, &match_slice[..match_len]);
-                        }
-
-                        if let Some((old_offset, old_match_len)) = candidate {
-                            if match_len > old_match_len
-                                || (match_len == old_match_len && offset < old_offset)
-                            {
-                                candidate = Some((offset, match_len));
-                            }
-                        } else {
-                            candidate = Some((offset, match_len));
-                        }
-                    }
+            // Repeat offsets are consulted before the hash tables: a match through
+            // the history is a symbol or two cheaper, so it only loses to a hashed
+            // match that is clearly longer.
+            let repeat_candidate = self.repeat_candidate(literals_len);
+            let hashed_candidate = self.hash_candidate();
+            let candidate = match (repeat_candidate, hashed_candidate) {
+                (Some(repeat), Some(hashed)) if repeat.1 + REP_MATCH_SLACK >= hashed.1 => {
+                    Some(repeat)
                 }
-            }
+                (Some(repeat), None) => Some(repeat),
+                (_, hashed) => hashed,
+            };
 
             if let Some((offset, match_len)) = candidate {
+                #[cfg(debug_assertions)]
+                self.debug_check_match(offset, match_len);
                 // For each index in the match we found we do not need to look for another match
                 // But we still want them registered in the suffix store
                 self.add_suffixes_till(self.suffix_idx + match_len);
@@ -294,6 +285,11 @@ impl MatchGenerator {
                 // Update the indexes, all indexes upto and including the current index have been included in a sequence now
                 self.suffix_idx += match_len;
                 self.last_idx_in_sequence = self.suffix_idx;
+                crate::encoding::offset_history::code_offset(
+                    &mut self.rep,
+                    offset as u32,
+                    literals.len() as u32,
+                );
                 handle_sequence(Sequence::Triple {
                     literals,
                     offset,
@@ -303,13 +299,159 @@ impl MatchGenerator {
                 return true;
             }
 
-            let last_entry = self.window.last_mut().unwrap();
-            let key = &last_entry.data[self.suffix_idx..self.suffix_idx + MIN_MATCH_LEN];
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx);
-            }
+            let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
+            // Overwrite unconditionally: the *most recent* occurrence of a key is the
+            // one that yields the smallest offset, and a small offset is both cheaper
+            // to encode and likely to hit one of the three repeat-offset codes.
+            suffixes.insert(&data[self.suffix_idx..], self.suffix_idx);
             self.suffix_idx += 1;
         }
+    }
+
+    /// Longest match found through the suffix store.
+    fn hash_candidate(&self) -> Option<(usize, usize)> {
+        let last_idx = self.window.len() - 1;
+        let last = &self.window[last_idx];
+        let data_slice = &last.data[self.suffix_idx..];
+
+        let mut candidate: Option<(usize, usize)> = None;
+        for (entry_idx, entry) in self.window.iter().enumerate() {
+            if let Some(match_index) = entry.suffixes.get(data_slice) {
+                if let Some(evaluated) = self.evaluate(entry_idx, match_index) {
+                    candidate = Self::better(candidate, evaluated);
+                }
+            }
+        }
+        candidate
+    }
+
+    /// Best match that can be written as a repeat code.
+    ///
+    /// `of` 1..=3 address the history directly only when the literal run is not
+    /// empty; with an empty run the reference shifts by one, and history[0] ends
+    /// up with no code at all. Those are exactly the offsets considered here, so
+    /// every match returned can actually be encoded cheaply.
+    fn repeat_candidate(&self, literals_len: usize) -> Option<(usize, usize)> {
+        let mut candidate: Option<(usize, usize)> = None;
+        for offset in crate::encoding::offset_history::repeat_offsets(self.rep, literals_len as u32)
+        {
+            let offset = offset as usize;
+            let match_len = self.count_match_back(offset);
+            if match_len >= MIN_MATCH_LEN {
+                candidate = Self::better(candidate, (offset, match_len));
+            }
+        }
+        candidate
+    }
+
+    /// Keeps the longer match; on a tie the smaller offset wins, because a small
+    /// offset needs fewer bits to encode and is likelier to be a repeat code.
+    fn better(
+        current: Option<(usize, usize)>,
+        candidate: (usize, usize),
+    ) -> Option<(usize, usize)> {
+        match current {
+            Some((offset, len))
+                if len > candidate.1 || (len == candidate.1 && offset <= candidate.0) =>
+            {
+                Some((offset, len))
+            }
+            _ => Some(candidate),
+        }
+    }
+
+    /// Length of the match at `match_index` of `entry`, and the offset it implies.
+    fn evaluate(&self, entry_idx: usize, match_index: usize) -> Option<(usize, usize)> {
+        let last_idx = self.window.len() - 1;
+        let entry = &self.window[entry_idx];
+        let last = &self.window[last_idx];
+        let data_slice = &last.data[self.suffix_idx..];
+
+        // Into the current entry the match may not run past the cursor, otherwise
+        // it would describe a copy overlapping the data it produces.
+        let match_slice = if entry_idx == last_idx {
+            &entry.data[match_index..self.suffix_idx]
+        } else {
+            &entry.data[match_index..]
+        };
+
+        let match_len = Self::common_prefix_len(match_slice, data_slice);
+        if match_len < MIN_MATCH_LEN {
+            return None;
+        }
+        Some((entry.base_offset + self.suffix_idx - match_index, match_len))
+    }
+
+    /// Verify in debug builds that the chosen match really describes the data.
+    ///
+    /// The offset arithmetic spans several window entries, so a mistake there would
+    /// otherwise surface only as a block that decodes into garbage - possibly not
+    /// even in our own tests, because the encoder and decoder would be wrong in
+    /// matching ways only if they shared the bug.
+    #[cfg(debug_assertions)]
+    fn debug_check_match(&self, offset: usize, match_len: usize) {
+        let last = self.window.last().unwrap();
+        let unprocessed = last.data.len() - self.suffix_idx;
+        if self.concat_window.len() < unprocessed + offset + match_len {
+            // The bytes we matched against are outside the retained window.
+            return;
+        }
+        let start = self.concat_window.len() - unprocessed - offset;
+        debug_assert_eq!(
+            &self.concat_window[start..start + match_len],
+            &last.data[self.suffix_idx..self.suffix_idx + match_len],
+            "match at offset {offset} does not describe the data"
+        );
+    }
+
+    /// Number of bytes that match when starting `offset` bytes before the cursor.
+    ///
+    /// The result never exceeds `offset`: like the hashed candidates, a match may
+    /// not overlap the bytes it will be copied to.
+    fn count_match_back(&self, offset: usize) -> usize {
+        if offset == 0 {
+            return 0;
+        }
+        let last_idx = self.window.len() - 1;
+        let last = &self.window[last_idx];
+        let limit = offset.min(last.data.len() - self.suffix_idx);
+        if limit < MIN_MATCH_LEN {
+            return 0;
+        }
+        let cursor = &last.data[self.suffix_idx..self.suffix_idx + limit];
+
+        // The window entries are contiguous: an entry holding data at distance
+        // `base_offset + suffix_idx` from the cursor. Find the one that starts at
+        // the byte we are interested in.
+        let start = self
+            .window
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, entry)| {
+                let index = (entry.base_offset + self.suffix_idx) as isize - offset as isize;
+                (index >= 0 && (index as usize) < entry.data.len()).then_some((idx, index as usize))
+            });
+        let Some((mut entry_idx, mut index)) = start else {
+            return 0;
+        };
+
+        let mut matched = 0;
+        while matched < limit && entry_idx <= last_idx {
+            let entry = &self.window[entry_idx];
+            let available = (entry.data.len() - index).min(limit - matched);
+            let common = Self::common_prefix_len(
+                &entry.data[index..index + available],
+                &cursor[matched..matched + available],
+            );
+            matched += common;
+            if common < available {
+                break;
+            }
+            entry_idx += 1;
+            index = 0;
+        }
+        matched
     }
 
     /// Find the common prefix length between two byte slices
@@ -333,15 +475,12 @@ impl MatchGenerator {
     /// Process bytes and add the suffixes to the suffix store up to a specific index
     #[inline(always)]
     fn add_suffixes_till(&mut self, idx: usize) {
-        let last_entry = self.window.last_mut().unwrap();
-        if last_entry.data.len() < MIN_MATCH_LEN {
-            return;
-        }
-        let slice = &last_entry.data[self.suffix_idx..idx];
-        for (key_index, key) in slice.windows(MIN_MATCH_LEN).enumerate() {
-            if !last_entry.suffixes.contains_key(key) {
-                last_entry.suffixes.insert(key, self.suffix_idx + key_index);
-            }
+        let start = self.suffix_idx;
+        let WindowEntry { data, suffixes, .. } = self.window.last_mut().unwrap();
+        let mut index = start;
+        while index + MIN_MATCH_LEN <= idx {
+            suffixes.insert(&data[index..], index);
+            index += 1;
         }
     }
 

@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use crate::{
     bit_io::BitWriter,
     encoding::frame_compressor::CompressState,
+    encoding::offset_history::code_offset,
     encoding::{Matcher, Sequence},
     fse::fse_encoder::{build_table_from_data, FSETable, State},
     huff0::huff0_encoder,
@@ -12,23 +13,25 @@ use crate::{
 pub fn compress_block<M: Matcher>(state: &mut CompressState<M>, output: &mut Vec<u8>) {
     let mut literals_vec = Vec::new();
     let mut sequences = Vec::new();
-    state.matcher.start_matching(|seq| {
-        match seq {
-            Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
-            Sequence::Triple {
-                literals,
-                offset,
-                match_len,
-            } => {
-                literals_vec.extend_from_slice(literals);
-                sequences.push(crate::blocks::sequence_section::Sequence {
-                    ll: literals.len() as u32,
-                    ml: match_len as u32,
-                    of: (offset + 3) as u32, // TODO make use of the offset history
-                });
-            }
+    let mut rep_offsets = state.rep_offsets;
+    state.matcher.start_matching(|seq| match seq {
+        Sequence::Literals { literals } => literals_vec.extend_from_slice(literals),
+        Sequence::Triple {
+            literals,
+            offset,
+            match_len,
+        } => {
+            literals_vec.extend_from_slice(literals);
+            let ll = literals.len() as u32;
+            let of = code_offset(&mut rep_offsets, offset as u32, ll);
+            sequences.push(crate::blocks::sequence_section::Sequence {
+                ll,
+                ml: match_len as u32,
+                of,
+            });
         }
     });
+    state.rep_offsets = rep_offsets;
 
     // literals section
 
